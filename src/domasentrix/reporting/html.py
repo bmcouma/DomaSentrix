@@ -25,6 +25,14 @@ h1 { margin: .3rem 0; } h2 { margin-top: 0; }
   font-weight: 700; background: #e8edf5; }
 .status-complete { color: #14633a; background: #e2f4e9; }
 .status-partial, .warning { color: #7a4b00; background: #fff1cf; }
+.status-new { color: #8d1717; background: #fde8e8; }
+.status-persistent { color: #334155; background: #e2e8f0; }
+.status-resolved { color: #14633a; background: #e2f4e9; }
+.delta-pos { color: #14633a; }
+.delta-neg { color: #8d1717; }
+.delta-zero { color: #536274; }
+.badge { display: inline-block; padding: .15rem .45rem; border-radius: .25rem;
+  font-size: .75rem; font-weight: 700; text-transform: uppercase; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: .65rem; border-bottom: 1px solid #e4e8ee; text-align: left;
   vertical-align: top; }
@@ -289,6 +297,188 @@ def render_html_report(report: Mapping[str, object]) -> str:
         '<section aria-labelledby="errors-heading">\n'
         '<h2 id="errors-heading">Operational errors</h2>\n'
         f"{error_html}\n"
+        "</section>\n"
+        "<footer>"
+        f"Report type: {report_type} | Schema version: {schema_version}. "
+        "For authorized defensive assessment use."
+        "</footer>\n</main>\n</body>\n</html>\n"
+    )
+
+
+def render_comparison_html_report(report: Mapping[str, object]) -> str:
+    """Render a security drift comparison report as a self-contained HTML page."""
+    report_type = _text(_field(report, "report_type"), "report_type")
+    if report_type != "assessment_comparison":
+        raise ValueError(
+            f"Unsupported report type: {report_type!r}. "
+            "Expected 'assessment_comparison'."
+        )
+    schema_version = escape(_text(_field(report, "schema_version"), "schema_version"))
+    generated_at = escape(_text(_field(report, "generated_at"), "generated_at"))
+    target = _mapping(_field(report, "target"), "target")
+    domain = escape(_text(_field(target, "domain"), "target.domain"))
+
+    baseline_data = _mapping(_field(report, "baseline"), "baseline")
+    comparison_data = _mapping(_field(report, "comparison"), "comparison")
+
+    baseline_id = escape(
+        _text(_field(baseline_data, "assessment_id"), "baseline.assessment_id")
+    )
+    comp_id = escape(
+        _text(_field(comparison_data, "assessment_id"), "comparison.assessment_id")
+    )
+    baseline_time = escape(
+        _text(_field(baseline_data, "created_at"), "baseline.created_at")
+    )
+    comp_time = escape(
+        _text(_field(comparison_data, "created_at"), "comparison.created_at")
+    )
+    baseline_score_raw = baseline_data.get("score")
+    comp_score_raw = comparison_data.get("score")
+    baseline_score = escape(_text(baseline_score_raw, "baseline.score"))
+    comp_score = escape(_text(comp_score_raw, "comparison.score"))
+    baseline_risk = escape(_text(baseline_data.get("risk"), "baseline.risk"))
+    comp_risk = escape(_text(comparison_data.get("risk"), "comparison.risk"))
+
+    summary = _mapping(_field(report, "summary"), "summary")
+    score_delta_raw = summary.get("score_delta")
+    score_change = escape(_text(summary.get("score_change"), "summary.score_change"))
+    risk_change = escape(_text(summary.get("risk_change"), "summary.risk_change"))
+    counts_raw = summary.get("counts", {})
+    counts = counts_raw if isinstance(counts_raw, dict) else {}
+    new_count = counts.get("new", 0)
+    pers_count = counts.get("persistent", 0)
+    res_count = counts.get("resolved", 0)
+
+    if isinstance(score_delta_raw, int) and not isinstance(score_delta_raw, bool):
+        delta_str = f"{score_delta_raw:+d}"
+        delta_class = (
+            "delta-pos" if score_delta_raw > 0
+            else "delta-neg" if score_delta_raw < 0
+            else "delta-zero"
+        )
+    else:
+        delta_str = "N/A"
+        delta_class = "delta-zero"
+
+    limitations_raw = _list(_field(report, "limitations"), "limitations")
+    if limitations_raw:
+        lim_items = "".join(
+            f"<li>{escape(_text(lim, 'limitation'))}</li>" for lim in limitations_raw
+        )
+        limitations_html = (
+            '<div class="warning"><strong>Comparison limitations:</strong>'
+            f"<ul>{lim_items}</ul></div>\n"
+        )
+    else:
+        limitations_html = ""
+
+    changes_raw = _list(_field(report, "changes"), "changes")
+    changes_by_source: dict[str, list[Mapping[str, object]]] = {
+        s: [] for s in SOURCE_ORDER
+    }
+    for change_item in changes_raw:
+        change_map = _mapping(change_item, "change")
+        src = _text(_field(change_map, "source"), "change.source")
+        if src in changes_by_source:
+            changes_by_source[src].append(change_map)
+
+    changes_html_parts: list[str] = []
+    status_borders = {
+        "new": "#d9383a",
+        "persistent": "#65758b",
+        "resolved": "#14633a",
+    }
+
+    for source in SOURCE_ORDER:
+        src_changes = changes_by_source[source]
+        changes_html_parts.append(f"<h3>{source.upper()} Module Changes</h3>")
+        if not src_changes:
+            changes_html_parts.append(
+                "<p>No finding status transitions observed for this module.</p>"
+            )
+            continue
+
+        for change in src_changes:
+            code = escape(_text(_field(change, "code"), "change.code"))
+            status = _text(_field(change, "status"), "change.status")
+            severity = _text(_field(change, "severity"), "change.severity")
+            if severity not in _SEVERITY_CLASSES:
+                raise ValueError(f"Unsupported finding severity: {severity}.")
+            message = escape(_text(_field(change, "message"), "change.message"))
+            border_color = status_borders.get(status, "#65758b")
+            status_label = escape(status.upper())
+
+            evidence_val = change.get("evidence")
+            remediation_val = change.get("remediation")
+            evidence_html = (
+                f"<p><strong>Evidence:</strong> {escape(str(evidence_val))}</p>"
+                if evidence_val is not None
+                else ""
+            )
+            remediation_html = (
+                f"<p><strong>Remediation:</strong> {escape(str(remediation_val))}</p>"
+                if remediation_val is not None
+                else ""
+            )
+
+            changes_html_parts.append(
+                f'<div class="finding" style="border-left-color: {border_color};">\n'
+                f'<h4><span class="badge status-{escape(status)}">'
+                f"{status_label}</span> "
+                f'<span class="severity severity-{severity}">'
+                f"[{severity.upper()}]</span> {code}</h4>\n"
+                f"<p>{message}</p>\n"
+                f"{evidence_html}{remediation_html}\n"
+                "</div>\n"
+            )
+
+    drift_details_html = "\n".join(changes_html_parts)
+
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n'
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>Security Drift Report - {domain}</title>\n"
+        f"<style>{_STYLESHEET}</style>\n"
+        "</head>\n<body>\n"
+        "<header>\n"
+        '<p class="eyebrow">DOMASENTRIX | SECURITY DRIFT &amp; '
+        "ASSESSMENT COMPARISON</p>\n"
+        "<h1>Security Drift Report</h1>\n"
+        f"<p>Target Domain: <strong>{domain}</strong></p>\n"
+        f"<p>Baseline: #{baseline_id} ({baseline_time}) &rarr; "
+        f"Comparison: #{comp_id} ({comp_time})</p>\n"
+        f"<p>Report Generated: {generated_at}</p>\n"
+        "</header>\n<main>\n"
+        '<section aria-labelledby="drift-summary-heading">\n'
+        '<h2 id="drift-summary-heading">Executive Drift Summary</h2>\n'
+        '<div class="summary">\n'
+        '<div class="summary-card"><strong>Score Transition</strong><br>'
+        f'<span class="score {delta_class}">{delta_str}</span><br>'
+        f"<span>{baseline_score} &rarr; {comp_score} "
+        f"({score_change.capitalize()})</span>"
+        "</div>\n"
+        '<div class="summary-card"><strong>Risk Classification</strong><br>'
+        f"<span>{baseline_risk} &rarr; {comp_risk}</span><br>"
+        f'<span class="badge">{risk_change.capitalize()}</span>'
+        "</div>\n"
+        '<div class="summary-card"><strong>Findings Drift</strong><br>'
+        f'<span style="color:#d9383a;font-weight:700;">{new_count} New</span> | '
+        f'<span style="color:#65758b;font-weight:700;">'
+        f"{pers_count} Persistent</span> | "
+        f'<span style="color:#14633a;font-weight:700;">{res_count} Resolved</span>'
+        "</div>\n"
+        '<div class="summary-card"><strong>Assessment IDs</strong><br>'
+        f"Baseline: #{baseline_id}<br>Comparison: #{comp_id}"
+        "</div>\n"
+        "</div>\n"
+        f"{limitations_html}"
+        "</section>\n"
+        '<section aria-labelledby="changes-heading">\n'
+        '<h2 id="changes-heading">Security Changes &amp; Drift Details</h2>\n'
+        f"{drift_details_html}\n"
         "</section>\n"
         "<footer>"
         f"Report type: {report_type} | Schema version: {schema_version}. "

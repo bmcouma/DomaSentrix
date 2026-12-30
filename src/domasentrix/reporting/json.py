@@ -3,13 +3,19 @@
 import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from domasentrix.core.target import normalize_domain
 from domasentrix.scoring.engine import CATEGORY_CAPS, SEVERITY_ORDER, SOURCE_ORDER
 from domasentrix.scoring.models import SecurityAssessment, SourceCategory
 
+if TYPE_CHECKING:
+    from domasentrix.comparison.models import AssessmentComparison
+
 SCHEMA_VERSION = "1.0"
 REPORT_TYPE = "domain_security_assessment"
+COMPARISON_SCHEMA_VERSION = "1.0"
+COMPARISON_REPORT_TYPE = "assessment_comparison"
 
 
 def build_assessment_report(
@@ -89,8 +95,135 @@ def serialize_assessment_report(
     unavailable_errors: Mapping[SourceCategory, str] | None = None,
 ) -> str:
     """Serialize an assessment using stable, UTF-8-compatible JSON."""
+    return serialize_report_data(
+        build_assessment_report(domain, assessment, unavailable_errors)
+    )
+
+
+def serialize_report_data(report: Mapping[str, object]) -> str:
+    """Serialize an already-built report without changing its timestamp."""
     return json.dumps(
-        build_assessment_report(domain, assessment, unavailable_errors),
+        report,
+        ensure_ascii=True,
+        allow_nan=False,
+        indent=2,
+    )
+
+
+def parse_assessment_report(serialized_report: str) -> dict[str, object]:
+    """Parse and validate the top-level versioned report structure."""
+    try:
+        value: object = json.loads(serialized_report)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Assessment report is not valid JSON: {exc}") from exc
+
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+        raise ValueError("Assessment report must be a JSON object with string keys.")
+
+    report = {key: item for key, item in value.items()}
+    if report.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError("Assessment report uses an unsupported schema version.")
+    if report.get("report_type") != REPORT_TYPE:
+        raise ValueError("Assessment report has an unsupported report type.")
+    required_fields = {
+        "generated_at",
+        "target",
+        "assessment",
+        "findings",
+        "operational_errors",
+    }
+    if not required_fields <= report.keys():
+        raise ValueError("Assessment report is missing required fields.")
+    return report
+
+
+def build_comparison_report(
+    comparison: "AssessmentComparison",
+) -> dict[str, object]:
+    """Build a structured dictionary representation of an assessment comparison."""
+    changes_data: list[dict[str, object]] = []
+    for source_comp in comparison.sources:
+        for change in source_comp.changes:
+            finding = change.comparison or change.baseline
+            if finding is None:
+                continue
+            changes_data.append(
+                {
+                    "source": source_comp.source,
+                    "code": finding.code,
+                    "status": change.status,
+                    "severity": finding.severity,
+                    "message": finding.message,
+                    "deduction": finding.deduction,
+                    "evidence": finding.evidence,
+                    "remediation": finding.remediation,
+                    "baseline": (
+                        {
+                            "code": change.baseline.code,
+                            "severity": change.baseline.severity,
+                            "message": change.baseline.message,
+                            "evidence": change.baseline.evidence,
+                            "remediation": change.baseline.remediation,
+                        }
+                        if change.baseline
+                        else None
+                    ),
+                    "comparison": (
+                        {
+                            "code": change.comparison.code,
+                            "severity": change.comparison.severity,
+                            "message": change.comparison.message,
+                            "evidence": change.comparison.evidence,
+                            "remediation": change.comparison.remediation,
+                        }
+                        if change.comparison
+                        else None
+                    ),
+                }
+            )
+
+    return {
+        "schema_version": COMPARISON_SCHEMA_VERSION,
+        "report_type": COMPARISON_REPORT_TYPE,
+        "generated_at": (
+            datetime.now(UTC)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        ),
+        "target": {"domain": comparison.domain},
+        "baseline": {
+            "assessment_id": comparison.baseline_id,
+            "created_at": comparison.baseline_created_at,
+            "score": comparison.baseline_score,
+            "risk": comparison.baseline_risk,
+        },
+        "comparison": {
+            "assessment_id": comparison.comparison_id,
+            "created_at": comparison.comparison_created_at,
+            "score": comparison.comparison_score,
+            "risk": comparison.comparison_risk,
+        },
+        "summary": {
+            "score_delta": comparison.score_delta,
+            "score_change": comparison.score_change,
+            "risk_change": comparison.risk_change,
+            "is_complete": comparison.is_complete,
+            "counts": {
+                "new": len(comparison.new_findings),
+                "persistent": len(comparison.persistent_findings),
+                "resolved": len(comparison.resolved_findings),
+            },
+        },
+        "limitations": list(comparison.limitations),
+        "changes": changes_data,
+    }
+
+
+def serialize_comparison_report(comparison: "AssessmentComparison") -> str:
+    """Serialize an assessment comparison using stable, UTF-8-compatible JSON."""
+    return json.dumps(
+        build_comparison_report(comparison),
         ensure_ascii=True,
         allow_nan=False,
         indent=2,
